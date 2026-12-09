@@ -194,6 +194,20 @@ static int fx2_get_fw_version(libusb_device_handle *hdl, struct version_info *vi
 	return (ret == (int)sizeof(*vi)) ? SR_OK : SR_ERR;
 }
 
+/* Firmware probe results, kept in sync with the DSL driver. */
+enum fx2_conf_profile {
+	FX2_PROFILE_NOT_READY = -1, /* device does not answer yet */
+	FX2_PROFILE_NO_FIRMWARE = 0,
+	FX2_PROFILE_FIRMWARE = 1,
+};
+
+/* Whether a failed request means that the device does not answer (yet). */
+static gboolean fx2_no_answer(int ret)
+{
+	return ret == LIBUSB_ERROR_TIMEOUT || ret == LIBUSB_ERROR_IO
+	    || ret == LIBUSB_ERROR_NO_DEVICE || ret == LIBUSB_ERROR_BUSY;
+}
+
 /*
  * PulseView: RAM firmware is running iff manufacturer/product are
  * "sigrok"/"fx2lafw". Do not probe GET_FW_VERSION here — on a C0
@@ -204,26 +218,60 @@ static int fx2_has_running_fw(libusb_device *dev)
 	libusb_device_handle *hdl = NULL;
 	struct libusb_device_descriptor des;
 	unsigned char man[64], prod[64];
-	int ok = 0;
+	int ret;
+	int status = FX2_PROFILE_NOT_READY;
 
-	if (!dev || libusb_get_device_descriptor(dev, &des) != 0)
-		return 0;
-	if (libusb_open(dev, &hdl) != 0)
-		return 0;
+	if (!dev)
+		return status;
+	if (libusb_get_device_descriptor(dev, &des) != 0)
+		return status;
+	if (libusb_open(dev, &hdl) != 0) {
+		/* Maybe the device is busy because its firmware is running. */
+		return FX2_PROFILE_FIRMWARE;
+	}
 
 	man[0] = prod[0] = 0;
-	if (des.iManufacturer)
-		libusb_get_string_descriptor_ascii(hdl, des.iManufacturer,
-						   man, sizeof(man));
-	if (des.iProduct)
-		libusb_get_string_descriptor_ascii(hdl, des.iProduct,
-						   prod, sizeof(prod));
-	libusb_close(hdl);
+	status = FX2_PROFILE_NO_FIRMWARE;
+	if (!des.iManufacturer)
+		goto close;
+	ret = libusb_get_string_descriptor_ascii(hdl, des.iManufacturer,
+						  man, sizeof(man));
+	if (ret < 0) {
+		if (fx2_no_answer(ret))
+			status = FX2_PROFILE_NOT_READY;
+		goto close;
+	}
+	if (g_ascii_strcasecmp((char *)man, "sigrok") != 0)
+		goto close;
+	if (!des.iProduct)
+		goto close;
+	ret = libusb_get_string_descriptor_ascii(hdl, des.iProduct,
+						  prod, sizeof(prod));
+	if (ret < 0) {
+		if (fx2_no_answer(ret))
+			status = FX2_PROFILE_NOT_READY;
+		goto close;
+	}
+	if (strstr((char *)prod, "fx2lafw") != NULL)
+		status = FX2_PROFILE_FIRMWARE;
 
-	if (g_ascii_strcasecmp((char *)man, "sigrok") == 0 &&
-	    strstr((char *)prod, "fx2lafw") != NULL)
-		ok = 1;
-	return ok;
+close:
+	libusb_close(hdl);
+	return status;
+}
+
+/* Retry a device that has not answered yet, like the DSL driver does. */
+static int fx2_probe_firmware(libusb_device *dev)
+{
+	int status = FX2_PROFILE_NOT_READY;
+	int tries;
+
+	for (tries = 0; tries < 3 && status == FX2_PROFILE_NOT_READY; tries++) {
+		if (tries > 0)
+			g_usleep(300 * 1000);
+		status = fx2_has_running_fw(dev);
+	}
+	return status;
 }
 
 /* After RAM upload the FX2 drops off the bus and comes back.
@@ -257,7 +305,7 @@ static libusb_device *fx2_wait_live(struct sr_context *sr_ctx,
 							   des.idVendor,
 							   des.idProduct))
 				continue;
-			if (!fx2_has_running_fw(devlist[i]))
+			if (fx2_has_running_fw(devlist[i]) != FX2_PROFILE_FIRMWARE)
 				continue;
 			found = libusb_ref_device(devlist[i]);
 			break;
@@ -730,7 +778,7 @@ static GSList *hw_scan(GSList *options)
 		struct sr_usb_dev_inst *usb_info;
 		libusb_device *live;
 		uint8_t bus, address;
-		int has_fw;
+		int fw_status;
 		int64_t now;
 
 		if (libusb_get_device_descriptor(devlist[i], &des) != 0)
@@ -743,15 +791,21 @@ static GSList *hw_scan(GSList *options)
 						   des.idVendor, des.idProduct))
 			continue;
 
-		has_fw = fx2_has_running_fw(devlist[i]);
+		fw_status = fx2_probe_firmware(devlist[i]);
 		live = NULL;
+
+		if (fw_status == FX2_PROFILE_NOT_READY) {
+			sr_warn("device does not answer yet, skip %04x:%04x",
+				des.idVendor, des.idProduct);
+			continue;
+		}
 
 		/*
 		 * PulseView: skip RAM upload when strings already say
 		 * sigrok/fx2lafw. nanoDLA C0 still needs one upload per
 		 * power-on; do not add the stub until firmware is live.
 		 */
-		if (!has_fw) {
+		if (fw_status == FX2_PROFILE_NO_FIRMWARE) {
 			now = g_get_monotonic_time();
 			if (last_upload && now - last_upload < G_TIME_SPAN_SECOND * 5) {
 				sr_info("skip re-upload %04x:%04x (waiting for FX2 re-enum)",
@@ -775,7 +829,7 @@ static GSList *hw_scan(GSList *options)
 				if (p2)
 					prof = p2;
 			}
-			has_fw = 1;
+			fw_status = FX2_PROFILE_FIRMWARE;
 		}
 
 		if (sr_usb_device_is_exists(live ? live : devlist[i])) {
@@ -801,7 +855,7 @@ static GSList *hw_scan(GSList *options)
 		devc->limit_samples = DEFAULT_SAMPLES;
 		devc->max_height = 1;
 		devc->op_mode = LO_OP_STREAM;
-		devc->fw_loaded = has_fw;
+		devc->fw_loaded = (fw_status == FX2_PROFILE_FIRMWARE);
 
 		sdi = sr_dev_inst_new(LOGIC, SR_ST_INACTIVE,
 				      prof->vendor, prof->model, "fx2lafw");
